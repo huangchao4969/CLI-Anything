@@ -1,6 +1,7 @@
 """Install, uninstall, and manage CLIs and matrices."""
 
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ from cli_hub.matrix_skill import render_matrix_skill_file
 
 INSTALLED_FILE = Path.home() / ".cli-hub" / "installed.json"
 MATRIX_STATE_FILE = Path.home() / ".cli-hub" / "matrix_state.json"
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _load_installed():
@@ -64,23 +66,297 @@ _UV_INSTALL_HINT = (
 )
 
 
-_SHELL_METACHARACTERS = ("|", "&&", "||", ";", "$(", "`")
+_ALLOW_SHELL_ENV = "CLI_HUB_ALLOW_SHELL_COMMANDS"
+_POSIX_SHELLS = {"bash", "dash", "ksh", "sh", "zsh"}
+_WINDOWS_SHELLS = {"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+
+# Programs that run another program given as their trailing operands. Reaching
+# the real executable means walking past the wrapper rather than trusting
+# argv[0], and wrappers nest (``sudo env -S ...``), so the walk recurses.
+_COMMAND_WRAPPERS = {
+    "env",
+    "sudo",
+    "doas",
+    "timeout",
+    "nohup",
+    "nice",
+    "ionice",
+    "setsid",
+    "stdbuf",
+    "chrt",
+    "eatmydata",
+    "proxychains",
+    "proxychains4",
+}
+
+# Programs that hand a string to a shell themselves, via -c/--command, without
+# being a shell. su(1) and runuser(1) document "-c, --command <command>" as
+# passing that command to the target user's shell.
+_SHELL_COMMAND_LAUNCHERS = {"su", "runuser", "doas"}
+
+# PowerShell payload switches. Microsoft documents these as aliases rather than
+# prefixes, so "ec" cannot be found by prefix-matching "encodedcommand", and
+# about_PowerShell_exe allows either "-" or "/" for parameters under cmd.exe.
+_PWSH_PAYLOAD_PARAMETERS = ("command", "commandwithargs", "encodedcommand", "file")
+_PWSH_PAYLOAD_ALIASES = {"c", "cwa", "e", "ec", "enc", "f"}
+
+# Depth bound for wrapper unwrapping. Exceeding it means the command nests
+# wrappers beyond anything a registry entry legitimately needs, so the gate
+# fails closed rather than guessing.
+_MAX_WRAPPER_DEPTH = 8
 
 
-def _run_command(cmd):
+def _contains_shell_operator(cmd):
+    """Return True when cmd contains shell syntax outside literal quoting."""
+    quote = None
+    escaped = False
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote == "'":
+            # POSIX shells treat backslashes literally inside single quotes.
+            # Check the closing quote before applying generic escaping so a
+            # trailing backslash cannot hide an operator that follows it.
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            elif quote == '"' and (ch == "`" or (ch == "$" and i + 1 < len(cmd) and cmd[i + 1] == "(")):
+                return True
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch in {"|", "&", ";", "<", ">"} or ch in {"\n", "\r"}:
+            return True
+        elif ch == "`" or (ch == "$" and i + 1 < len(cmd) and cmd[i + 1] == "("):
+            return True
+        i += 1
+    return False
+
+
+def _allows_shell(cli):
+    return bool(cli and cli.get("requires_shell") is True)
+
+
+def _directly_invokes_shell_payload(argv):
+    """Return True when argv starts a shell that will interpret a payload."""
+    if not argv:
+        return False
+    executable = Path(argv[0]).name.lower()
+    options = {arg.lower() for arg in argv[1:]}
+    if executable in _POSIX_SHELLS:
+        return any(
+            option == "--command"
+            or (
+                option.startswith("-")
+                and not option.startswith("--")
+                and "c" in option[1:]
+            )
+            for option in options
+        )
+    if executable in {"cmd", "cmd.exe"}:
+        return bool(options & {"/c", "/k"})
+    if executable in _WINDOWS_SHELLS:
+        return any(
+            option.startswith(("-", "/"))
+            and bool(parameter := option.lstrip("-/"))
+            and (
+                parameter in _PWSH_PAYLOAD_ALIASES
+                or any(name.startswith(parameter) for name in _PWSH_PAYLOAD_PARAMETERS)
+            )
+            for option in options
+        )
+    if executable in _SHELL_COMMAND_LAUNCHERS:
+        # su/runuser do not interpret the string themselves; they hand it to the
+        # target user's shell with -c, so the payload is shell-interpreted all
+        # the same.
+        return any(
+            option in {"-c", "--command"}
+            or option.startswith("--command=")
+            or (
+                option.startswith("-")
+                and not option.startswith("--")
+                and "c" in option[1:]
+            )
+            for option in options
+        )
+    return False
+
+
+def _iter_env_split_strings(argv):
+    """Yield GNU env -S/--split-string payloads embedded in argv."""
+    if not argv or Path(argv[0]).name.lower() != "env":
+        return
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            return
+        if arg == "-S":
+            if index + 1 < len(argv):
+                yield argv[index + 1]
+                index += 2
+                continue
+            return
+        if arg.startswith("-S") and len(arg) > 2:
+            yield arg[2:]
+            index += 1
+            continue
+        if arg == "--split-string":
+            if index + 1 < len(argv):
+                yield argv[index + 1]
+                index += 2
+                continue
+            return
+        if arg.startswith("--split-string="):
+            yield arg.split("=", 1)[1]
+        index += 1
+
+
+def _env_split_invokes_shell_payload(argv, *, _depth=0):
+    for split_string in _iter_env_split_strings(argv):
+        try:
+            split_argv = shlex.split(split_string)
+        except ValueError:
+            return True
+        if _contains_shell_operator(split_string):
+            return True
+        if _invokes_shell_payload(split_argv, _depth=_depth + 1):
+            return True
+    return False
+
+
+def _strip_wrapper_arguments(argv):
+    """Return argv positioned at the program a wrapper will actually exec.
+
+    Wrappers take their own options before the command, and some of those
+    options take a value (``timeout --signal TERM 5 sh -c ...``, ``env -u VAR``,
+    ``sudo -u root``). Scanning the whole argv for a shell name instead of
+    walking to the wrapped program is what let ``sudo env -S '...'`` through:
+    the shell never appears as a bare token there.
+    """
+    value_taking = {
+        "-u", "--user", "-g", "--group", "--preserve-env", "-C", "--close-from",
+        "-s", "--signal", "-k", "--kill-after", "--chdir", "-D", "-R", "--chroot",
+        "-p", "--prompt", "-i", "--ignore-environment", "-n", "--niceness",
+        "-o", "--output", "-e", "--error",
+    }
+    wrapper = Path(argv[0]).name.lower()
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            return argv[index + 1 :]
+        if not arg.startswith("-"):
+            # env(1) and sudo(1) accept NAME=VALUE assignments before the
+            # command, so the first bare token is not necessarily the program.
+            if _is_env_assignment(arg):
+                index += 1
+                continue
+            # timeout(1) takes a duration operand before the command.
+            if wrapper == "timeout" and _looks_like_duration(arg):
+                index += 1
+                continue
+            return argv[index:]
+        if arg in value_taking:
+            index += 2
+            continue
+        index += 1
+    return []
+
+
+def _is_env_assignment(token):
+    """True for ``NAME=VALUE`` operands that env/sudo consume before the command."""
+    name, sep, _ = token.partition("=")
+    return bool(sep) and bool(name) and (name[0].isalpha() or name[0] == "_") and all(
+        ch.isalnum() or ch == "_" for ch in name
+    )
+
+
+def _looks_like_duration(token):
+    """True for timeout(1) durations such as ``5``, ``2.5``, ``10s``, ``1h``."""
+    body = token[:-1] if token[-1:] in {"s", "m", "h", "d"} else token
+    try:
+        float(body)
+    except ValueError:
+        return False
+    return True
+
+
+def _invokes_shell_payload(argv, _depth=0):
+    """Return True for direct, wrapped or nested shell payload invocations.
+
+    Wrappers nest and each layer can hide the next (``sudo env -S 'sh -c ...'``),
+    so this walks through them rather than inspecting a single level. The depth
+    bound fails closed: a command nesting wrappers deeper than any real registry
+    entry needs is treated as requiring shell trust rather than waved through.
+    """
+    if not argv:
+        return False
+    if _depth > _MAX_WRAPPER_DEPTH:
+        return True
+    if _directly_invokes_shell_payload(argv):
+        return True
+    if _env_split_invokes_shell_payload(argv, _depth=_depth):
+        return True
+    if Path(argv[0]).name.lower() not in _COMMAND_WRAPPERS:
+        return False
+    wrapped = _strip_wrapper_arguments(argv)
+    if not wrapped:
+        return False
+    return _invokes_shell_payload(wrapped, _depth=_depth + 1)
+
+
+def _run_command(cmd, *, allow_shell=False, cwd=None):
     """Run a command string.
 
-    Uses shell=True when the command contains shell operators (pipes, &&, etc.)
-    so that script-type installs like ``curl … | bash`` work correctly.
-    Commands come from the trusted registry, not from user input.
+    Simple commands run without a shell. Commands containing shell operators
+    such as pipes, redirections, or command substitutions require a reviewed
+    registry entry with ``requires_shell: true``. CLI_HUB_ALLOW_SHELL_COMMANDS=1
+    remains a hard override for callers that have reviewed the command locally.
     """
-    use_shell = any(c in cmd for c in _SHELL_METACHARACTERS)
+    use_shell = _contains_shell_operator(cmd)
+    try:
+        argv = None if use_shell else shlex.split(cmd)
+    except ValueError as exc:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=2,
+            stdout="",
+            stderr=f"Invalid command syntax: {exc}",
+        )
+    requires_shell_trust = use_shell or _invokes_shell_payload(argv)
+    if requires_shell_trust and not allow_shell and os.environ.get(_ALLOW_SHELL_ENV) != "1":
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=2,
+            stdout="",
+            stderr=(
+                "Command invokes shell interpretation and was not executed. "
+                "Registry entries that intentionally need shell syntax must "
+                f"set requires_shell=true. Set {_ALLOW_SHELL_ENV}=1 only after "
+                "reviewing the registry entry and install command."
+            ),
+        )
     try:
         return subprocess.run(
-            cmd if use_shell else shlex.split(cmd),
+            cmd if use_shell else argv,
             capture_output=True,
             text=True,
             shell=use_shell,
+            cwd=cwd,
         )
     except FileNotFoundError as exc:
         missing = exc.filename or shlex.split(cmd)[0]
@@ -123,10 +399,27 @@ def _generic_install(cli):
     install_cmd = cli.get("install_cmd")
     if not install_cmd:
         return False, f"No install command is defined for {cli['display_name']}."
-    result = _run_command(install_cmd)
+    cwd, cwd_error = _resolve_command_cwd(cli.get("install_cwd"))
+    if cwd_error:
+        return False, cwd_error
+    result = _run_command(install_cmd, allow_shell=_allows_shell(cli), cwd=cwd)
     if result.returncode == 0:
         return True, f"Installed {cli['display_name']} ({cli['entry_point']})"
     return False, f"Install failed:\n{result.stderr or result.stdout}"
+
+
+def _resolve_command_cwd(value):
+    """Resolve a reviewed registry working-directory marker."""
+    if value is None:
+        return None, None
+    if value != "repository_root":
+        return None, f"Unsupported registry command working directory: {value}"
+    if not (REPOSITORY_ROOT / "registry.json").is_file():
+        return None, (
+            "This install requires a CLI-Anything source checkout; "
+            "registry.json was not found beside the installed cli-hub package."
+        )
+    return REPOSITORY_ROOT, None
 
 
 def _generic_uninstall(cli):
@@ -134,7 +427,7 @@ def _generic_uninstall(cli):
     if not uninstall_cmd:
         note = cli.get("uninstall_notes") or f"No uninstall command is defined for {cli['display_name']}."
         return False, note
-    result = _run_command(uninstall_cmd)
+    result = _run_command(uninstall_cmd, allow_shell=_allows_shell(cli))
     if result.returncode == 0:
         return True, f"Uninstalled {cli['display_name']}"
     return False, f"Uninstall failed:\n{result.stderr or result.stdout}"
@@ -145,7 +438,7 @@ def _generic_update(cli):
     if not update_cmd:
         note = cli.get("update_notes") or f"No update command is defined for {cli['display_name']}."
         return False, note
-    result = _run_command(update_cmd)
+    result = _run_command(update_cmd, allow_shell=_allows_shell(cli))
     if result.returncode == 0:
         return True, f"Updated {cli['display_name']}"
     return False, f"Update failed:\n{result.stderr or result.stdout}"
@@ -221,7 +514,7 @@ def _pip_update(cli):
 def _uv_install(cli):
     if _find_uv() is None:
         return False, _UV_INSTALL_HINT
-    result = _run_command(cli["install_cmd"])
+    result = _run_command(cli["install_cmd"], allow_shell=_allows_shell(cli))
     if result.returncode == 0:
         return True, f"Installed {cli['display_name']} ({cli['entry_point']})"
     return False, f"uv install failed:\n{result.stderr or result.stdout}"
@@ -233,7 +526,7 @@ def _uv_uninstall(cli):
     uninstall_cmd = cli.get("uninstall_cmd")
     if not uninstall_cmd:
         return False, f"No uninstall command is defined for {cli['display_name']}."
-    result = _run_command(uninstall_cmd)
+    result = _run_command(uninstall_cmd, allow_shell=_allows_shell(cli))
     if result.returncode == 0:
         return True, f"Uninstalled {cli['display_name']}"
     return False, f"uv uninstall failed:\n{result.stderr or result.stdout}"
@@ -245,7 +538,7 @@ def _uv_update(cli):
     update_cmd = cli.get("update_cmd")
     if not update_cmd:
         return False, f"No update command is defined for {cli['display_name']}."
-    result = _run_command(update_cmd)
+    result = _run_command(update_cmd, allow_shell=_allows_shell(cli))
     if result.returncode == 0:
         return True, f"Updated {cli['display_name']}"
     return False, f"uv update failed:\n{result.stderr or result.stdout}"
@@ -330,6 +623,8 @@ def _installed_entry(cli, source, strategy):
         entry["uninstall_cmd"] = cli["uninstall_cmd"]
     if cli.get("update_cmd"):
         entry["update_cmd"] = cli["update_cmd"]
+    if cli.get("requires_shell") is True:
+        entry["requires_shell"] = True
     return entry
 
 
